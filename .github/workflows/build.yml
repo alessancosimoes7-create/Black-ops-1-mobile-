@@ -1,0 +1,198 @@
+
+name: Analisar projeto Black Ops 1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+
+      - name: Extrair ZIP e analisar projeto
+        shell: bash
+        run: |
+          mkdir -p extracted source-export
+
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          zips = list(Path(".").glob("*.zip"))
+
+          if not zips:
+              raise SystemExit("ERRO: Nenhum ZIP encontrado na raiz do repositorio.")
+
+          for archive in zips:
+              print("Extraindo:", archive)
+
+              with zipfile.ZipFile(archive) as z:
+                  for item in z.infolist():
+                      name = item.filename.replace("\\", "/")
+                      parts = Path(name).parts
+
+                      if name.startswith("/") or ".." in parts:
+                          print("Ignorado caminho inseguro:", name)
+                          continue
+
+                      if item.file_size > 1024 * 1024 * 1024:
+                          print("Arquivo muito grande:", name)
+                          continue
+
+                      target = Path("extracted") / name
+
+                      if item.is_dir():
+                          target.mkdir(parents=True, exist_ok=True)
+                      else:
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          with z.open(item) as src, open(target, "wb") as dst:
+                              import shutil
+                              shutil.copyfileobj(src, dst)
+
+          print("Extracao concluida.")
+          PY
+
+      - name: Exportar inventario e codigo
+        shell: bash
+        run: |
+          cat > /tmp/analyze.py <<'PY'
+          import os
+          import hashlib
+          import mimetypes
+
+          ROOT = "extracted"
+          OUT = "source-export"
+
+          os.makedirs(OUT, exist_ok=True)
+
+          ignored = {
+              ".git", "node_modules", "__pycache__",
+              ".cache", ".next", "coverage"
+          }
+
+          text_ext = {
+              ".js", ".jsx", ".ts", ".tsx",
+              ".mjs", ".c", ".cc", ".cpp",
+              ".h", ".hpp", ".html", ".css",
+              ".scss", ".json", ".md", ".txt",
+              ".yml", ".yaml", ".xml", ".toml",
+              ".cmake", ".sh", ".bat", ".ps1",
+              ".py", ".glsl", ".vert", ".frag",
+              ".wgsl", ".vue", ".svelte", ".php",
+              ".rs", ".go", ".properties",
+              ".gitignore", ".wasm"
+          }
+
+          files = []
+          inventory = []
+
+          for root, dirs, names in os.walk(ROOT):
+              dirs[:] = sorted(d for d in dirs if d not in ignored)
+
+              for name in sorted(names):
+                  path = os.path.join(root, name)
+                  rel = os.path.relpath(path, ROOT)
+
+                  try:
+                      size = os.path.getsize(path)
+                      ext = os.path.splitext(name)[1].lower()
+                      mime = mimetypes.guess_type(name)[0] or "unknown"
+
+                      with open(path, "rb") as f:
+                          data = f.read()
+
+                      digest = hashlib.sha256(data).hexdigest()
+
+                      inventory.append(
+                          f"{rel} | {size} bytes | {mime} | SHA256: {digest}"
+                      )
+
+                      if ext in text_ext and size <= 1024 * 1024:
+                          try:
+                              content = data.decode("utf-8")
+
+                              files.append(
+                                  (rel, content, size, digest)
+                              )
+                          except UnicodeDecodeError:
+                              inventory.append(
+                                  f"  BINARY: {rel}"
+                              )
+                      else:
+                          inventory.append(
+                              f"  NOT EXPORTED AS TEXT: {rel}"
+                          )
+
+                  except Exception as e:
+                      inventory.append(f"ERROR: {rel}: {e}")
+
+          with open(OUT + "/inventory.txt", "w") as f:
+              f.write("INVENTARIO COMPLETO DO PROJETO\n\n")
+              f.write("\n".join(inventory))
+
+          chunk_number = 1
+          current_size = 0
+          limit = 400 * 1024
+          output = None
+
+          for path, content, size, digest in files:
+              block = (
+                  "\n" + "=" * 70 + "\n"
+                  + "FILE: " + path + "\n"
+                  + "SIZE: " + str(size) + "\n"
+                  + "SHA256: " + digest + "\n"
+                  + "=" * 70 + "\n\n"
+                  + content + "\n"
+              )
+
+              encoded = block.encode("utf-8")
+
+              if output is None or current_size + len(encoded) > limit:
+                  if output:
+                      output.close()
+
+                  output = open(
+                      f"{OUT}/source_{chunk_number:03}.txt",
+                      "w",
+                      encoding="utf-8"
+                  )
+                  chunk_number += 1
+                  current_size = 0
+
+              output.write(block)
+              current_size += len(encoded)
+
+          if output:
+              output.close()
+
+          with open(OUT + "/summary.txt", "w") as f:
+              f.write("ANALISE DO PROJETO\n")
+              f.write(f"Arquivos de texto: {len(files)}\n")
+              f.write(f"Arquivos catalogados: {len(inventory)}\n")
+              f.write(f"Partes de codigo: {chunk_number - 1}\n")
+
+          print("Analise concluida!")
+          print("Arquivos catalogados:", len(inventory))
+          print("Arquivos de texto:", len(files))
+          PY
+
+          python3 /tmp/analyze.py
+
+      - name: Compactar resultado
+        run: |
+          cd source-export
+          zip -r ../black-ops-analysis.zip .
+
+      - name: Disponibilizar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: black-ops-analysis
+          path: black-ops-analysis.zip
+          retention-days: 7
